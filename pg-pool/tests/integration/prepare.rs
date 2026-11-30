@@ -1,5 +1,5 @@
+use deadpool_postgres::tokio_postgres::error::SqlState;
 use pg_pool::{pg, pgr, Type};
-use tokio_postgres::error::SqlState;
 
 #[tokio::test]
 async fn invalid_prepare_statement_pg() {

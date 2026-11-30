@@ -11,7 +11,7 @@ use rustls::{
     server::ParsedCertificate,
 };
 use server_conf::TlsConf;
-use tokio_postgres::{Socket, tls::MakeTlsConnect};
+use deadpool_postgres::tokio_postgres::{Socket, tls::MakeTlsConnect};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 #[derive(Clone)]
