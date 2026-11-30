@@ -30,13 +30,14 @@ pub use deadpool_postgres::{
 
 use log::error;
 use deadpool_postgres::{
-    Config, Hook, HookError, ManagerConfig, RecyclingMethod, Runtime, Timeouts,
+    Config, Hook, HookError, ManagerConfig, RecyclingMethod, Runtime, SslMode, Timeouts,
     tokio_postgres::NoTls,
 };
 use server_conf::{SV_CONF, DbConf};
 use std::sync::LazyLock;
 use std::time::Duration;
 mod driver;
+mod tls;
 
 pub static PG_POOL: LazyLock<Pool> = LazyLock::new(|| create_pool(&SV_CONF.db, "w").unwrap());
 
@@ -71,11 +72,14 @@ pub fn create_pool(db: &DbConf, role: &str) -> Result<Pool, String> {
     cfg.keepalives_idle = Some(Duration::from_secs(60));
     // NOTE: Runtime is also configurable.
     cfg.manager = Some(ManagerConfig { recycling_method: RecyclingMethod::Verified });
-    let mut builder = cfg.builder(NoTls)
-        .map_err(|e| {
-            error!("{} {:?}", e, SV_CONF.db);
-            format!("Cannot process pg config: {e}")
-        })?
+    let builder = if let Some(tls) = &db.tls {
+        cfg.ssl_mode = Some(SslMode::Require);
+        cfg.builder(tls::connector(tls, db.tls_verify_host.unwrap_or(true))?)
+    } else {
+        cfg.builder(NoTls)
+    };
+    let mut builder = builder
+        .map_err(|e| format!("Cannot process pg config: {e}"))?
         .max_size(pool_max)
         .timeouts(timeouts)
         .runtime(Runtime::Tokio1);
