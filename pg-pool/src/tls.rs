@@ -168,13 +168,13 @@ mod tests {
         .unwrap();
         let first = generate_simple_self_signed(vec!["first.example".into()]).unwrap();
         fs::write(&cert, first.cert.pem()).unwrap();
-        fs::write(&key, first.key_pair.serialize_pem()).unwrap();
+        fs::write(&key, first.signing_key.serialize_pem()).unwrap();
         fs::write(&ca, first.cert.pem()).unwrap();
         assert!(connector.make_tls_connect("localhost").is_ok());
 
         let CertifiedKey {
             cert: second_cert,
-            key_pair: second_key,
+            signing_key: second_key,
         } = generate_simple_self_signed(vec!["second.example".into()]).unwrap();
         fs::write(&cert, second_cert.pem()).unwrap();
         assert!(connector.make_tls_connect("localhost").is_err());

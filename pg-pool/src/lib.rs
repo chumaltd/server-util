@@ -41,6 +41,29 @@ mod tls;
 
 pub static PG_POOL: LazyLock<Pool> = LazyLock::new(|| create_pool(&SV_CONF.db, "w").unwrap());
 
+/// Check the writer and any configured read route before serving requests.
+/// The read route uses the configured writer fallback.
+pub async fn init() -> Result<(), String> {
+    check_startup_connection("writer", pg::get().await).await?;
+    if SV_CONF.dbr.is_some() {
+        check_startup_connection("reader", pgr::get().await).await?;
+    }
+    Ok(())
+}
+
+async fn check_startup_connection(
+    role: &str,
+    client: Result<pg::Client, PoolError>,
+) -> Result<(), String> {
+    let client = client
+        .map_err(|error| format!("PostgreSQL {role} startup connection failed: {error:?}"))?;
+    client
+        .simple_query("SELECT 1")
+        .await
+        .map_err(|error| format!("PostgreSQL {role} startup query failed: {error:?}"))?;
+    Ok(())
+}
+
 // Connection pool for read replica
 pub static PGR_POOL: LazyLock<Option<Pool>> = LazyLock::new(|| {
     match &SV_CONF.dbr {
