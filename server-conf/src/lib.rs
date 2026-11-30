@@ -2,6 +2,9 @@ use std::net::SocketAddr;
 use regex::Regex;
 use std::sync::LazyLock;
 
+mod tls;
+pub use tls::ListenTlsPem;
+
 mod schema;
 pub use schema::{
     BackendConfig,
