@@ -1,11 +1,11 @@
 [package]
 name = "server-conf"
 version = "0.15.0"
-rust-version = "1.85"
+rust-version = "1.88"
 authors.workspace = true
 edition.workspace = true
 
 [dependencies]
 config = "0.15"
 regex = "1.10"
-serde = { version = "1.0", features = ["derive"] }
+serde.workspace = true

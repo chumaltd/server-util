@@ -1,0 +1,24 @@
+use std::sync::LazyLock;
+
+use deadpool::managed;
+use deadpool_redis::Runtime;
+use log::error;
+use server_conf::SV_CONF;
+
+pub use manager::{Connection, Manager};
+
+mod manager;
+pub mod rds;
+
+pub type Pool = managed::Pool<Manager, Connection>;
+
+pub static RDS_POOL: LazyLock<Pool> = LazyLock::new(|| init_pool().unwrap());
+
+fn init_pool() -> Result<Pool, Box<dyn std::error::Error>> {
+    let conf = SV_CONF.redis.as_ref();
+    let url = conf.map_or("redis://[::1]/", |redis| redis.url.as_str());
+    let tls = conf.and_then(|redis| redis.tls.as_ref());
+    let verify_host = conf.and_then(|redis| redis.tls_verify_host).unwrap_or(true);
+    let manager = Manager::new(url, tls, verify_host).inspect_err(|error| error!("{error}"))?;
+    Ok(Pool::builder(manager).runtime(Runtime::Tokio1).build()?)
+}

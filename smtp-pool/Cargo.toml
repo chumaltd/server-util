@@ -1,12 +1,12 @@
 [package]
 name = "smtp-pool"
 version = "0.2.1"
-rust-version = "1.85"
+rust-version = "1.88"
 edition.workspace = true
 authors.workspace = true
 
 [dependencies]
 lettre = { version = "0.11", default-features = false, features = ["aws-lc-rs", "hostname", "pool", "rustls-native-certs", "smtp-transport", "tokio1-rustls"] }
-log = "0.4"
+log.workspace = true
 rustls-pki-types = "1"
-server-conf = { path = "../server-conf" }
+server-conf.workspace = true

@@ -7,14 +7,14 @@ authors.workspace = true
 
 [dependencies]
 deadpool-postgres = "0.14"
-log = "0.4"
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+log.workspace = true
+rustls = { workspace = true, features = ["std"] }
 rustls-native-certs = "0.8"
-server-conf = { path = "../server-conf" }
-tokio = { version = "1", features = ["time"] }
+server-conf.workspace = true
+tokio = { workspace = true, features = ["time"] }
 tokio-postgres-rustls = "0.14"
 
 [dev-dependencies]
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-tempfile = "3"
-tokio = { version = "1", features = ["rt", "macros", "net", "io-util"] }
+rcgen.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util"] }

@@ -6,9 +6,9 @@ edition.workspace = true
 
 [features]
 default = ["otel", "tls"]
-envoy = ["dep:base64", "dep:log", "dep:serde", "dep:serde_json"]
-tls = ["tonic/tls-aws-lc"]
-test-support = ["tokio/rt", "tokio/time"]
+envoy = ["dep:base64", "dep:log", "dep:serde", "dep:serde_json", "dep:server-conf"]
+tls = ["dep:server-conf", "tonic/tls-aws-lc"]
+test-support = ["tokio/rt", "tokio/time", "tonic/channel"]
 otel = [
     "dep:env_logger",
     "dep:log",
@@ -16,20 +16,22 @@ otel = [
     "dep:opentelemetry",
     "dep:opentelemetry-otlp",
     "dep:opentelemetry_sdk",
+    "dep:server-conf",
     "dep:tracing",
     "dep:tracing-opentelemetry",
     "dep:tracing-subscriber",
     "tokio/rt",
+    "tonic/codegen",
 ]
 
 [dependencies]
 base64 = { version = "0.23", optional = true }
-serde = { version = "1", features = ["derive"], optional = true }
+serde = { workspace = true, optional = true }
 serde_json = { version = "1", optional = true }
 env_logger = { version = "0.11", optional = true }
-log = { version = "0.4", features = ["std"], optional = true }
+log = { workspace = true, features = ["std"], optional = true }
 opentelemetry-appender-log = { version = "0.33", optional = true }
-server-conf = { path = "../server-conf" }
+server-conf = { workspace = true, optional = true }
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"], optional = true }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "tls-roots", "logs", "trace"], optional = true }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["logs", "trace"], optional = true }
@@ -38,7 +40,7 @@ tracing-opentelemetry = { version = "0.34", default-features = false, optional =
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "registry"], optional = true }
 signal-hook = "0.4"
 signal-hook-tokio = { version = "0.4", features = ["futures-v0_3"] }
-tokio = { version = "1", features = ["macros", "net"] }
+tokio = { workspace = true, features = ["macros", "net"] }
 tokio-stream = { version = "0.1", features = ["net"] }
-tonic = "0.14"
+tonic = { version = "0.14", default-features = false, features = ["server", "router"] }
 triggered = "0.1.2"
