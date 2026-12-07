@@ -5,6 +5,9 @@ rust-version = "1.88"
 edition.workspace = true
 authors.workspace = true
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [dependencies]
 deadpool-postgres = "0.14"
 log.workspace = true

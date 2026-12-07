@@ -5,6 +5,9 @@ rust-version = "1.88"
 authors.workspace = true
 edition.workspace = true
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [dependencies]
 config = "0.15"
 regex = "1.10"

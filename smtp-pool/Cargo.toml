@@ -5,6 +5,9 @@ rust-version = "1.88"
 edition.workspace = true
 authors.workspace = true
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [dependencies]
 lettre = { version = "0.11", default-features = false, features = ["aws-lc-rs", "hostname", "pool", "rustls-native-certs", "smtp-transport", "tokio1-rustls"] }
 log.workspace = true
