@@ -85,7 +85,3 @@ pub async fn get() -> Result<Client, PoolError> {
 pub fn close() {
     driver::close(&PG_POOL);
 }
-
-pub fn vec2string<T: std::fmt::Display>(v: &Box<[T]>) -> String {
-    v.iter().map(|s| format!("'{}'", s)).collect::<Vec<String>>().join(",")
-}

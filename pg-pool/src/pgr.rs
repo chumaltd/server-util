@@ -88,7 +88,3 @@ pub fn close() {
         driver::close(pool);
     }
 }
-
-pub fn vec2string<T: std::fmt::Display>(v: &Box<[T]>) -> String {
-    v.iter().map(|s| format!("'{}'", s)).collect::<Vec<String>>().join(",")
-}
