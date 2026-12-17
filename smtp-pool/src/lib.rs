@@ -20,12 +20,23 @@ const SUBMISSIONS_PORT: u16 = 465;
 const DEFAULT_POOL_MAX: usize = 10;
 const DEFAULT_POOL_IDLE_SECS: u64 = 60;
 const DEFAULT_IO_TIMEOUT_SECS: u64 = 30;
+const STARTUP_CHECK_TIMEOUT_SECS: u64 = 5;
 
 /// Global SMTP connection pool initialized from `SV_CONF.mail`.
 pub static SMTP_POOL: LazyLock<SmtpPool> = LazyLock::new(|| {
     let mail_conf = SV_CONF.mail.as_ref().expect("mail config is required");
     SmtpPool::from_conf(mail_conf).unwrap()
 });
+
+/// Verify connectivity to the configured SMTP server at startup without panicking on bad config.
+pub async fn init() -> Result<(), SmtpError> {
+    let mail_conf = SV_CONF
+        .mail
+        .as_ref()
+        .ok_or_else(|| SmtpError::Config("mail config is not set".into()))?;
+    SmtpPool::validate_conf(mail_conf)?;
+    SMTP_POOL.check().await
+}
 
 /// Send an email through the global [`SMTP_POOL`].
 pub async fn send(mail: Mail) -> Result<(), SmtpError> {
@@ -85,9 +96,27 @@ pub struct SmtpPool {
 }
 
 impl SmtpPool {
-    pub fn from_conf(mail_conf: &MailConf) -> Result<Self, SmtpError> {
+    fn validate_conf(
+        mail_conf: &MailConf,
+    ) -> Result<(TlsConf, Option<(String, String)>), SmtpError> {
         let tls = mail_conf.tls.clone().unwrap_or_default();
         tls_setup::validate_client_identity(&tls)?;
+
+        let credentials = match (&mail_conf.api_user, &mail_conf.api_key) {
+            (Some(user), Some(key)) => Some((user.clone(), key.clone())),
+            (None, None) => None,
+            _ => {
+                return Err(SmtpError::Config(
+                    "SMTP authentication requires both api_user and api_key".into(),
+                ));
+            }
+        };
+
+        Ok((tls, credentials))
+    }
+
+    pub fn from_conf(mail_conf: &MailConf) -> Result<Self, SmtpError> {
+        let (tls, credentials) = Self::validate_conf(mail_conf)?;
 
         let max_size = mail_conf
             .pool_max
@@ -99,16 +128,6 @@ impl SmtpPool {
                 .pool_idle
                 .map_or(DEFAULT_POOL_IDLE_SECS, u64::from),
         );
-
-        let credentials = match (&mail_conf.api_user, &mail_conf.api_key) {
-            (Some(user), Some(key)) => Some((user.clone(), key.clone())),
-            (None, None) => None,
-            _ => {
-                return Err(SmtpError::Config(
-                    "SMTP authentication requires both api_user and api_key".into(),
-                ));
-            }
-        };
 
         let manager = Manager {
             host: mail_conf.api_host.clone(),
@@ -131,6 +150,31 @@ impl SmtpPool {
             pool,
             default_from: mail_conf.from.clone(),
         })
+    }
+
+    /// Establish a pooled connection (TCP, TLS/mTLS, EHLO, AUTH) and verify it with `NOOP`.
+    pub async fn check(&self) -> Result<(), SmtpError> {
+        tokio::time::timeout(Duration::from_secs(STARTUP_CHECK_TIMEOUT_SECS), async {
+            let mut conn = self
+                .pool
+                .get()
+                .await
+                .map_err(|err| SmtpError::Pool(err.to_string()))?;
+            conn.in_flight = true;
+            match conn.client.noop().await {
+                Ok(()) => {
+                    conn.in_flight = false;
+                    conn.last_used = Instant::now();
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = managed::Object::take(conn);
+                    Err(SmtpError::Transport(err))
+                }
+            }
+        })
+        .await
+        .map_err(|_| SmtpError::Transport(mail_send::Error::Timeout))?
     }
 
     pub async fn send(&self, mail: Mail) -> Result<(), SmtpError> {
@@ -640,5 +684,81 @@ mod tests {
             }),
             Err(SmtpError::Config(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn check_verifies_mtls_and_warms_pool_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.crt");
+        let cert_path = dir.path().join("tls.crt");
+        let key_path = dir.path().join("tls.key");
+
+        let pki = TestPki::generate("localhost");
+        pki.write_client_files(&ca_path, &cert_path, &key_path);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let conf = MailConf {
+            from: "noreply@example.com".into(),
+            admin_addr: "admin@example.com".into(),
+            api_host: "localhost".into(),
+            api_port: Some(port),
+            api_user: None,
+            api_key: None,
+            pool_max: Some(1),
+            pool_idle: Some(60),
+            sender_host: None,
+            tls_verify_host: Some(true),
+            tls: Some(TlsConf {
+                ca: Some(ca_path.to_str().unwrap().into()),
+                cert: Some(cert_path.to_str().unwrap().into()),
+                key: Some(key_path.to_str().unwrap().into()),
+            }),
+        };
+
+        let pool = SmtpPool::from_conf(&conf).unwrap();
+        let acceptor = pki.server_acceptor();
+
+        let serve = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let peer = tls.get_ref().1.peer_certificates().unwrap();
+            assert_eq!(peer.len(), 2);
+
+            let (reader, mut writer) = tokio::io::split(tls);
+            let mut reader = BufReader::new(reader);
+            writer
+                .write_all(b"220 postfix.test ESMTP\r\n")
+                .await
+                .unwrap();
+
+            let mut noop_count = 0usize;
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap() > 0 {
+                if line.starts_with("EHLO ") {
+                    writer
+                        .write_all(b"250-postfix.test\r\n250 SIZE 10240000\r\n")
+                        .await
+                        .unwrap();
+                } else if line == "NOOP\r\n" {
+                    noop_count += 1;
+                    writer.write_all(b"250 2.0.0 Ok\r\n").await.unwrap();
+                    break;
+                }
+                line.clear();
+            }
+            noop_count
+        };
+
+        let (noops, check_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, pool.check())
+        })
+        .await
+        .unwrap();
+
+        check_res.unwrap();
+        assert_eq!(noops, 1);
+        assert_eq!(pool.pool.status().size, 1);
     }
 }
