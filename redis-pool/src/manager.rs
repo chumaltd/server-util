@@ -1,4 +1,8 @@
-use std::ops::{Deref, DerefMut};
+use std::{
+    io,
+    ops::{Deref, DerefMut},
+    time::Duration,
+};
 
 use deadpool::managed::{self, Metrics, RecycleResult};
 use redis::{
@@ -9,6 +13,8 @@ use redis::{
 use server_conf::TlsConf;
 use tls_setup::ServerName;
 use tokio::net::TcpStream;
+
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Connection(managed::Object<Manager>);
 
@@ -117,6 +123,7 @@ struct TlsConnection {
     info: ConnectionInfo,
     paths: TlsConf,
     verify_host: bool,
+    connect_timeout: Duration,
 }
 
 impl TlsConnection {
@@ -146,6 +153,7 @@ impl TlsConnection {
             info,
             paths: paths.clone(),
             verify_host,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         })
     }
 
@@ -165,14 +173,23 @@ impl TlsConnection {
                 error.to_string(),
             ))
         })?;
-        let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
-        let tls = connector.connect(server_name, tcp).await?;
-        let (conn, driver) = MultiplexedConnection::new_with_config(
-            self.info.redis_settings(),
-            tls,
-            AsyncConnectionConfig::default(),
-        )
-        .await?;
+        let (conn, driver) = tokio::time::timeout(self.connect_timeout, async {
+            let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+            let tls = connector.connect(server_name, tcp).await?;
+            MultiplexedConnection::new_with_config(
+                self.info.redis_settings(),
+                tls,
+                AsyncConnectionConfig::default(),
+            )
+            .await
+        })
+        .await
+        .map_err(|_| {
+            RedisError::from(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Redis TLS connection timed out",
+            ))
+        })??;
         tokio::spawn(driver);
         Ok(conn)
     }
@@ -295,5 +312,46 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_connect_times_out_when_server_stalls() {
+        let listener = TcpListener::bind("[::1]:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let ca_file = dir.path().join("ca.crt");
+        let cert_file = dir.path().join("tls.crt");
+        let key_file = dir.path().join("tls.key");
+
+        let pki = TestPki::generate("::1");
+        pki.write_client_files(&ca_file, &cert_file, &key_file);
+
+        let mut manager = Manager::new(
+            &url,
+            Some(&TlsConf {
+                ca: Some(ca_file.to_str().unwrap().into()),
+                cert: Some(cert_file.to_str().unwrap().into()),
+                key: Some(key_file.to_str().unwrap().into()),
+            }),
+            true,
+        )
+        .unwrap();
+        manager.tls.as_mut().unwrap().connect_timeout = Duration::from_millis(100);
+        let pool = crate::Pool::builder(manager)
+            .runtime(deadpool_redis::Runtime::Tokio1)
+            .max_size(1)
+            .build()
+            .unwrap();
+
+        let stall_server = async {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+
+        let result = tokio::select! {
+            res = pool.get() => res,
+            () = stall_server => panic!("server stall elapsed before connect timeout"),
+        };
+        assert!(result.is_err());
     }
 }

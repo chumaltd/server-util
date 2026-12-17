@@ -100,12 +100,22 @@ impl SmtpPool {
                 .map_or(DEFAULT_POOL_IDLE_SECS, u64::from),
         );
 
+        let credentials = match (&mail_conf.api_user, &mail_conf.api_key) {
+            (Some(user), Some(key)) => Some((user.clone(), key.clone())),
+            (None, None) => None,
+            _ => {
+                return Err(SmtpError::Config(
+                    "SMTP authentication requires both api_user and api_key".into(),
+                ));
+            }
+        };
+
         let manager = Manager {
             host: mail_conf.api_host.clone(),
             port: mail_conf.api_port.unwrap_or(SUBMISSIONS_PORT),
             tls,
             verify_host: mail_conf.tls_verify_host.unwrap_or(true),
-            credentials: mail_conf.api_user.clone().zip(mail_conf.api_key.clone()),
+            credentials,
             helo_host: mail_conf.sender_host.clone(),
             idle_timeout,
             io_timeout: Duration::from_secs(DEFAULT_IO_TIMEOUT_SECS),
@@ -130,14 +140,16 @@ impl SmtpPool {
             SmtpError::Pool(err.to_string())
         })?;
 
+        conn.in_flight = true;
         let result = conn.client.send(message).await;
         match result {
             Ok(_) => {
+                conn.in_flight = false;
                 conn.last_used = Instant::now();
                 Ok(())
             }
             Err(err) => {
-                conn.broken = true;
+                let _ = managed::Object::take(conn);
                 error!("smtp_pool send: {err}");
                 Err(SmtpError::Transport(err))
             }
@@ -148,7 +160,7 @@ impl SmtpPool {
 struct PooledClient {
     client: SmtpClient<TlsStream<TcpStream>>,
     last_used: Instant,
-    broken: bool,
+    in_flight: bool,
 }
 
 struct Manager {
@@ -185,7 +197,7 @@ impl managed::Manager for Manager {
         Ok(PooledClient {
             client,
             last_used: Instant::now(),
-            broken: false,
+            in_flight: false,
         })
     }
 
@@ -194,8 +206,10 @@ impl managed::Manager for Manager {
         conn: &mut Self::Type,
         _metrics: &Metrics,
     ) -> RecycleResult<Self::Error> {
-        if conn.broken {
-            return Err(RecycleError::message("previous SMTP operation failed"));
+        if conn.in_flight {
+            return Err(RecycleError::message(
+                "previous SMTP operation did not complete",
+            ));
         }
         if conn.last_used.elapsed() > self.idle_timeout {
             return Err(RecycleError::message("SMTP idle timeout exceeded"));
@@ -502,5 +516,129 @@ mod tests {
 
         assert_eq!(messages, 2);
         assert_eq!(noops, 1);
+    }
+
+    #[tokio::test]
+    async fn evicts_broken_connection_immediately_on_send_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.crt");
+        let cert_path = dir.path().join("tls.crt");
+        let key_path = dir.path().join("tls.key");
+
+        let pki = TestPki::generate("localhost");
+        pki.write_client_files(&ca_path, &cert_path, &key_path);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let conf = MailConf {
+            from: "noreply@example.com".into(),
+            admin_addr: "admin@example.com".into(),
+            api_host: "localhost".into(),
+            api_port: Some(port),
+            api_user: None,
+            api_key: None,
+            pool_max: Some(1),
+            pool_idle: Some(60),
+            sender_host: None,
+            tls_verify_host: Some(true),
+            tls: Some(TlsConf {
+                ca: Some(ca_path.to_str().unwrap().into()),
+                cert: Some(cert_path.to_str().unwrap().into()),
+                key: Some(key_path.to_str().unwrap().into()),
+            }),
+        };
+
+        let pool = SmtpPool::from_conf(&conf).unwrap();
+        let acceptor = pki.server_acceptor();
+
+        // First connection rejects MAIL FROM with 554; pool must evict it immediately.
+        let reject_first = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let (reader, mut writer) = tokio::io::split(tls);
+            let mut reader = BufReader::new(reader);
+            writer
+                .write_all(b"220 postfix.test ESMTP\r\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap() > 0 {
+                if line.starts_with("EHLO ") {
+                    writer
+                        .write_all(b"250-postfix.test\r\n250 SIZE 10240000\r\n")
+                        .await
+                        .unwrap();
+                } else if line.starts_with("MAIL FROM:") {
+                    writer.write_all(b"554 5.7.1 Rejected\r\n").await.unwrap();
+                    break;
+                }
+                line.clear();
+            }
+        };
+
+        let ((), first_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                reject_first,
+                pool.send(Mail::new("First").to("a@example.com").text("one"))
+            )
+        })
+        .await
+        .unwrap();
+        assert!(matches!(first_res, Err(SmtpError::Transport(_))));
+        assert_eq!(pool.pool.status().size, 0);
+
+        // Next send opens a fresh connection and succeeds.
+        let (captured, second_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                serve_one_smtps_message(&listener, acceptor),
+                pool.send(Mail::new("Second").to("b@example.com").text("two"))
+            )
+        })
+        .await
+        .unwrap();
+        second_res.unwrap();
+        assert_eq!(captured.rcpt_to, vec!["<b@example.com>"]);
+    }
+
+    #[test]
+    fn rejects_partial_smtp_credentials() {
+        let base = MailConf {
+            from: "noreply@example.com".into(),
+            admin_addr: "admin@example.com".into(),
+            api_host: "localhost".into(),
+            api_port: None,
+            api_user: None,
+            api_key: None,
+            pool_max: None,
+            pool_idle: None,
+            sender_host: None,
+            tls_verify_host: None,
+            tls: None,
+        };
+
+        assert!(SmtpPool::from_conf(&base).is_ok());
+        assert!(
+            SmtpPool::from_conf(&MailConf {
+                api_user: Some("user".into()),
+                api_key: Some("secret".into()),
+                ..base.clone()
+            })
+            .is_ok()
+        );
+        assert!(matches!(
+            SmtpPool::from_conf(&MailConf {
+                api_user: Some("user".into()),
+                ..base.clone()
+            }),
+            Err(SmtpError::Config(_))
+        ));
+        assert!(matches!(
+            SmtpPool::from_conf(&MailConf {
+                api_key: Some("secret".into()),
+                ..base
+            }),
+            Err(SmtpError::Config(_))
+        ));
     }
 }

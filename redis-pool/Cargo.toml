@@ -15,7 +15,7 @@ log.workspace = true
 redis = { version = "1.8.3", default-features = false, features = ["tokio-comp"] }
 server-conf.workspace = true
 tls-setup = { workspace = true, features = ["tokio"] }
-tokio = { workspace = true, features = ["net", "rt"] }
+tokio = { workspace = true, features = ["net", "rt", "time"] }
 
 [dev-dependencies]
 tempfile.workspace = true
