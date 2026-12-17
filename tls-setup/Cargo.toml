@@ -1,0 +1,27 @@
+[package]
+name = "tls-setup"
+version = "0.1.0"
+rust-version = "1.88"
+edition.workspace = true
+authors.workspace = true
+
+[features]
+default = ["tokio"]
+tokio = ["dep:tokio-rustls"]
+test-support = ["tokio", "dep:rcgen"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+rcgen = { workspace = true, optional = true }
+rustls = { workspace = true, features = ["std"] }
+rustls-native-certs = "0.8"
+server-conf.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, optional = true }
+
+[dev-dependencies]
+rcgen.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
+tokio-rustls = { version = "0.26", default-features = false }

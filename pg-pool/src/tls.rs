@@ -1,17 +1,5 @@
-use std::sync::Arc;
-
-use rustls::{
-    ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
-    client::{
-        verify_server_cert_signed_by_trust_anchor,
-        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    },
-    crypto::{WebPkiSupportedAlgorithms, aws_lc_rs, verify_tls12_signature, verify_tls13_signature},
-    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
-    server::ParsedCertificate,
-};
-use server_conf::TlsConf;
 use deadpool_postgres::tokio_postgres::{Socket, tls::MakeTlsConnect};
+use server_conf::TlsConf;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 #[derive(Clone)]
@@ -21,9 +9,7 @@ pub(super) struct ReloadingConnector {
 }
 
 pub(super) fn connector(tls: &TlsConf, verify_host: bool) -> Result<ReloadingConnector, String> {
-    if tls.cert.is_some() != tls.key.is_some() {
-        return Err("pg TLS client authentication requires both cert and key".into());
-    }
+    tls_setup::validate_client_identity(tls).map_err(|error| error.to_string())?;
     Ok(ReloadingConnector {
         tls: tls.clone(),
         verify_host,
@@ -36,107 +22,13 @@ impl MakeTlsConnect<Socket> for ReloadingConnector {
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn make_tls_connect(&mut self, domain: &str) -> Result<Self::TlsConnect, Self::Error> {
-        // Follow the current Secret volume paths for every new physical connection.
-        let mut connector = MakeRustlsConnect::new(self.client_config()?);
-        Ok(MakeTlsConnect::<Socket>::make_tls_connect(&mut connector, domain)?)
-    }
-}
-
-impl ReloadingConnector {
-    fn client_config(&self) -> Result<ClientConfig, String> {
-        let native_certs = rustls_native_certs::load_native_certs();
-        let mut roots = RootCertStore::empty();
-        roots.add_parsable_certificates(native_certs.certs);
-        if let Some(ca) = &self.tls.ca {
-            for cert in read_certificates(ca)? {
-                roots.add(cert)
-                    .map_err(|error| format!("Cannot use pg TLS CA ({ca}): {error}"))?;
-            }
-        }
-
-        let provider = Arc::new(aws_lc_rs::default_provider());
-        let algorithms = provider.signature_verification_algorithms;
-        let builder = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|error| format!("Cannot initialize pg TLS: {error}"))?;
-        let builder = if self.verify_host {
-            builder.with_root_certificates(roots)
-        } else {
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(VerifyCertificateChain {
-                    roots,
-                    algorithms,
-                }))
-        };
-        if let Some((cert, key)) = self.tls.cert.as_ref().zip(self.tls.key.as_ref()) {
-            let chain = read_certificates(cert)?;
-            let private_key = PrivateKeyDer::from_pem_file(key)
-                .map_err(|error| format!("Cannot load pg TLS client key ({key}): {error}"))?;
-            builder
-                .with_client_auth_cert(chain, private_key)
-                .map_err(|error| format!("Cannot use pg TLS client identity: {error}"))
-        } else {
-            Ok(builder.with_no_client_auth())
-        }
-    }
-}
-
-fn read_certificates(path: &str) -> Result<Vec<CertificateDer<'static>>, String> {
-    let certificates = CertificateDer::pem_file_iter(path)
-        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-        .map_err(|error| format!("Cannot load pg TLS certificates ({path}): {error}"))?;
-    if certificates.is_empty() {
-        return Err(format!("No PEM certificates in pg TLS file ({path})"));
-    }
-    Ok(certificates)
-}
-
-#[derive(Debug)]
-struct VerifyCertificateChain {
-    roots: RootCertStore,
-    algorithms: WebPkiSupportedAlgorithms,
-}
-
-impl ServerCertVerifier for VerifyCertificateChain {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        verify_server_cert_signed_by_trust_anchor(
-            &ParsedCertificate::try_from(end_entity)?,
-            &self.roots,
-            intermediates,
-            now,
-            self.algorithms.all,
-        )?;
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(message, cert, signature, &self.algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(message, cert, signature, &self.algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.algorithms.supported_schemes()
+        // Reload PEM files from disk for every new physical connection.
+        let config = tls_setup::client_config(&self.tls, self.verify_host)?;
+        let mut connector = MakeRustlsConnect::new(config);
+        Ok(MakeTlsConnect::<Socket>::make_tls_connect(
+            &mut connector,
+            domain,
+        )?)
     }
 }
 

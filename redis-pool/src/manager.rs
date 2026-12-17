@@ -1,15 +1,14 @@
-use std::{
-    fs, io,
-    ops::{Deref, DerefMut},
-};
+use std::ops::{Deref, DerefMut};
 
 use deadpool::managed::{self, Metrics, RecycleResult};
 use redis::{
-    Client, ClientTlsConfig, Cmd, ConnectionAddr, ConnectionInfo, ErrorKind, IntoConnectionInfo,
-    Pipeline, RedisError, RedisFuture, RedisResult, TlsCertificates, Value,
+    AsyncConnectionConfig, Cmd, ConnectionAddr, ConnectionInfo, ErrorKind, IntoConnectionInfo,
+    Pipeline, RedisError, RedisFuture, RedisResult, Value,
     aio::{ConnectionLike, MultiplexedConnection},
 };
 use server_conf::TlsConf;
+use tls_setup::ServerName;
+use tokio::net::TcpStream;
 
 pub struct Connection(managed::Object<Manager>);
 
@@ -98,7 +97,7 @@ impl managed::Manager for Manager {
 
     async fn create(&self) -> RedisResult<Self::Type> {
         match &self.tls {
-            Some(tls) => tls.client()?.get_multiplexed_async_connection().await,
+            Some(tls) => tls.connect().await,
             None => self.inner.create().await,
         }
     }
@@ -113,6 +112,8 @@ impl managed::Manager for Manager {
 }
 
 struct TlsConnection {
+    host: String,
+    port: u16,
     info: ConnectionInfo,
     paths: TlsConf,
     verify_host: bool,
@@ -120,13 +121,13 @@ struct TlsConnection {
 
 impl TlsConnection {
     fn new(info: ConnectionInfo, paths: &TlsConf, verify_host: bool) -> RedisResult<Self> {
-        if paths.cert.is_some() != paths.key.is_some() {
-            return Err((
+        tls_setup::validate_client_identity(paths).map_err(|error| {
+            RedisError::from((
                 ErrorKind::InvalidClientConfig,
-                "redis.tls requires both cert and key for client authentication",
-            )
-                .into());
-        }
+                "invalid redis.tls",
+                error.to_string(),
+            ))
+        })?;
         let (host, port) = match info.addr() {
             ConnectionAddr::Tcp(host, port) | ConnectionAddr::TcpTls { host, port, .. } => {
                 (host.clone(), *port)
@@ -140,71 +141,55 @@ impl TlsConnection {
             }
         };
         Ok(Self {
-            info: info.set_addr(ConnectionAddr::TcpTls {
-                host,
-                port,
-                insecure: false,
-                tls_params: None,
-            }),
+            host,
+            port,
+            info,
             paths: paths.clone(),
             verify_host,
         })
     }
 
-    fn client(&self) -> RedisResult<Client> {
-        let client_tls = match self.paths.cert.as_ref().zip(self.paths.key.as_ref()) {
-            Some((cert, key)) => Some(ClientTlsConfig {
-                client_cert: read_pem(cert)?,
-                client_key: read_pem(key)?,
-            }),
-            None => None,
-        };
-        let root_cert = self.paths.ca.as_deref().map(read_pem).transpose()?;
-
-        // redis-rs uses rustls's process default and both providers may be enabled by the app.
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        }
-        let client = Client::build_with_tls(
-            self.info.clone(),
-            TlsCertificates {
-                client_tls,
-                root_cert,
-            },
-        )?;
-        if self.verify_host {
-            return Ok(client);
-        }
-        let info = client.get_connection_info().clone();
-        let mut addr = info.addr().clone();
-        addr.set_danger_accept_invalid_hostnames(true);
-        Client::open(info.set_addr(addr))
-    }
-}
-
-fn read_pem(path: &str) -> io::Result<Vec<u8>> {
-    fs::read(path).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("Cannot read Redis TLS file ({path}): {error}"),
+    async fn connect(&self) -> RedisResult<MultiplexedConnection> {
+        let connector =
+            tls_setup::client_connector(&self.paths, self.verify_host).map_err(|error| {
+                RedisError::from((
+                    ErrorKind::InvalidClientConfig,
+                    "cannot configure Redis TLS",
+                    error.to_string(),
+                ))
+            })?;
+        let server_name = ServerName::try_from(self.host.clone()).map_err(|error| {
+            RedisError::from((
+                ErrorKind::InvalidClientConfig,
+                "invalid Redis TLS server name",
+                error.to_string(),
+            ))
+        })?;
+        let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+        let tls = connector.connect(server_name, tcp).await?;
+        let (conn, driver) = MultiplexedConnection::new_with_config(
+            self.info.redis_settings(),
+            tls,
+            AsyncConnectionConfig::default(),
         )
-    })
+        .await?;
+        tokio::spawn(driver);
+        Ok(conn)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
-    use rustls::{RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer};
-    use std::{sync::Arc, time::Duration};
+    use std::time::Duration;
+    use tls_setup::test_support::TestPki;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
-    use tokio_rustls::TlsAcceptor;
 
     #[tokio::test]
-    async fn pool_reloads_mutual_tls_on_new_connections() {
+    async fn pool_reloads_mutual_tls_full_chain_on_new_connections() {
         let listener = TcpListener::bind("[::1]:0").await.unwrap();
         let url = format!("redis://{}", listener.local_addr().unwrap());
         let dir = tempfile::tempdir().unwrap();
@@ -231,42 +216,15 @@ mod tests {
             .unwrap();
 
         for _ in 0..2 {
-            let mut ca = CertificateParams::default();
-            ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-            let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
-            let key = KeyPair::generate().unwrap();
-            let cert = CertificateParams::new(vec!["::1".into()])
-                .unwrap()
-                .signed_by(&key, &ca)
-                .unwrap();
-            fs::write(&ca_file, ca.pem()).unwrap();
-            fs::write(&cert_file, cert.pem()).unwrap();
-            fs::write(&key_file, key.serialize_pem()).unwrap();
+            let pki = TestPki::generate("::1");
+            pki.write_client_files(&ca_file, &cert_file, &key_file);
 
-            let mut roots = RootCertStore::empty();
-            roots.add(ca.der().clone()).unwrap();
-            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-                Arc::new(roots),
-                provider.clone(),
-            )
-            .build()
-            .unwrap();
-            let server = ServerConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_client_cert_verifier(verifier)
-                .with_single_cert(
-                    vec![cert.der().clone()],
-                    PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-                )
-                .unwrap();
-            let acceptor = TlsAcceptor::from(Arc::new(server));
+            let acceptor = pki.server_acceptor();
             let serve = async {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = acceptor.accept(stream).await.unwrap();
                 let peer = stream.get_ref().1.peer_certificates().unwrap();
-                assert_eq!(peer, &[cert.der().clone()]);
+                assert_eq!(peer, &[pki.client_leaf_der, pki.intermediate_der]);
                 let mut request = [0; 14];
                 stream.read_exact(&mut request).await.unwrap();
                 assert_eq!(&request, b"*1\r\n$4\r\nPING\r\n");
@@ -284,5 +242,58 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn verify_host_false_allows_mismatched_hostname_with_trusted_ca() {
+        let listener = TcpListener::bind("[::1]:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let ca_file = dir.path().join("ca.crt");
+        let cert_file = dir.path().join("tls.crt");
+        let key_file = dir.path().join("tls.key");
+
+        let pki = TestPki::generate("redis.internal");
+        pki.write_client_files(&ca_file, &cert_file, &key_file);
+
+        let mut manager = Manager::new(
+            &url,
+            Some(&TlsConf {
+                ca: Some(ca_file.to_str().unwrap().into()),
+                cert: Some(cert_file.to_str().unwrap().into()),
+                key: Some(key_file.to_str().unwrap().into()),
+            }),
+            false,
+        )
+        .unwrap();
+        let tls = manager.tls.as_mut().unwrap();
+        let settings = tls.info.redis_settings().clone().set_skip_set_lib_name();
+        tls.info = tls.info.clone().set_redis_settings(settings);
+        let pool = crate::Pool::builder(manager)
+            .runtime(deadpool_redis::Runtime::Tokio1)
+            .max_size(1)
+            .build()
+            .unwrap();
+
+        let acceptor = pki.server_acceptor();
+        let serve = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            let mut request = [0; 14];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"*1\r\n$4\r\nPING\r\n");
+            stream.write_all(b"+PONG\r\n").await.unwrap();
+        };
+        let ping = async {
+            let mut conn = pool.get().await.unwrap();
+            let pong: String = redis::cmd("PING").query_async(&mut conn).await.unwrap();
+            assert_eq!(pong, "PONG");
+            drop(Connection::take(conn));
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, ping);
+        })
+        .await
+        .unwrap();
     }
 }

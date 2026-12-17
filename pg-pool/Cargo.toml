@@ -1,6 +1,6 @@
 [package]
 name = "pg-pool"
-version = "0.11.0"
+version = "0.11.1"
 rust-version = "1.88"
 edition.workspace = true
 authors.workspace = true
@@ -11,9 +11,8 @@ unsafe_code = "forbid"
 [dependencies]
 deadpool-postgres = "0.15"
 log.workspace = true
-rustls = { workspace = true, features = ["std"] }
-rustls-native-certs = "0.8"
 server-conf.workspace = true
+tls-setup.workspace = true
 tokio = { workspace = true, features = ["time"] }
 tokio-postgres-rustls = "0.14"
 
