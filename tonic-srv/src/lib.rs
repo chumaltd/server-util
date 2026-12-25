@@ -1,5 +1,7 @@
 use std::{
-    fs, future::Future, io,
+    fs,
+    future::Future,
+    io,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -15,7 +17,7 @@ use triggered::Listener;
 #[cfg(feature = "tls")]
 mod tls;
 #[cfg(feature = "tls")]
-pub use tls::server_builder;
+pub use tls::{serve_tls, server_builder};
 
 pub mod auth;
 
@@ -30,26 +32,46 @@ pub async fn serve(
     listener: TcpListener,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
+    serve_incoming(router, TcpListenerStream::new(listener), shutdown).await
+}
+
+pub(crate) async fn serve_incoming<S, IO, IE>(
+    router: Router,
+    incoming: S,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), Error>
+where
+    S: Stream<Item = Result<IO, IE>> + Unpin,
+    IO: tokio::io::AsyncRead
+        + tokio::io::AsyncWrite
+        + tonic::transport::server::Connected
+        + Unpin
+        + Send
+        + 'static,
+    IE: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let _ = fs::remove_file(READY_PATH);
     let ready = Arc::new(Mutex::new(ReadyFile { stopped: false }));
     let incoming = ReadyIncoming {
-        incoming: TcpListenerStream::new(listener),
+        incoming,
         ready: Some(Arc::clone(&ready)),
     };
     let shutdown = async {
         shutdown.await;
         ready.lock().unwrap().remove();
     };
-    router.serve_with_incoming_shutdown(incoming, shutdown).await
+    router
+        .serve_with_incoming_shutdown(incoming, shutdown)
+        .await
 }
 
-struct ReadyIncoming {
-    incoming: TcpListenerStream,
+struct ReadyIncoming<S> {
+    incoming: S,
     ready: Option<Arc<Mutex<ReadyFile>>>,
 }
 
-impl Stream for ReadyIncoming {
-    type Item = <TcpListenerStream as Stream>::Item;
+impl<S: Stream + Unpin> Stream for ReadyIncoming<S> {
+    type Item = S::Item;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if let Some(ready) = self.ready.take() {

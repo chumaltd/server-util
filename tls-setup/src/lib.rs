@@ -2,7 +2,7 @@ use std::{fmt, sync::Arc};
 
 pub use rustls::pki_types::ServerName;
 use rustls::{
-    ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme,
     client::{
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
         verify_server_cert_signed_by_trust_anchor,
@@ -11,9 +11,9 @@ use rustls::{
         WebPkiSupportedAlgorithms, aws_lc_rs, verify_tls12_signature, verify_tls13_signature,
     },
     pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject},
-    server::ParsedCertificate,
+    server::{ParsedCertificate, WebPkiClientVerifier},
 };
-use server_conf::TlsConf;
+use server_conf::{ListenTlsPem, TlsConf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsError(String);
@@ -126,6 +126,68 @@ pub fn client_connector(
     Ok(tokio_rustls::TlsConnector::from(Arc::new(client_config(
         tls,
         verify_host,
+    )?)))
+}
+
+/// Build a [`rustls::ServerConfig`] from listener PEM material and ALPN protocols.
+///
+/// When `pem.client_ca` is `Some`, client certificates are mandatory and verified
+/// strictly against the supplied CA bundle.
+pub fn server_config(
+    pem: ListenTlsPem,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<ServerConfig, TlsError> {
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let builder = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| TlsError::new(format!("Cannot initialize TLS: {error}")))?;
+    let builder = match pem.client_ca {
+        Some(ca) => {
+            let mut roots = RootCertStore::empty();
+            for cert in CertificateDer::pem_slice_iter(&ca) {
+                let cert = cert.map_err(|error| {
+                    TlsError::new(format!("Cannot load TLS client CA: {error}"))
+                })?;
+                roots
+                    .add(cert)
+                    .map_err(|error| TlsError::new(format!("Cannot use TLS client CA: {error}")))?;
+            }
+            if roots.is_empty() {
+                return Err(TlsError::new("No PEM certificates in TLS client CA"));
+            }
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|error| {
+                    TlsError::new(format!("Cannot build TLS client verifier: {error}"))
+                })?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let certs = CertificateDer::pem_slice_iter(&pem.cert)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| TlsError::new(format!("Cannot load TLS server certificates: {error}")))?;
+    if certs.is_empty() {
+        return Err(TlsError::new("No PEM certificates in TLS server cert"));
+    }
+    let key = PrivateKeyDer::from_pem_slice(&pem.key)
+        .map_err(|error| TlsError::new(format!("Cannot load TLS server private key: {error}")))?;
+    let mut config = builder
+        .with_single_cert(certs, key)
+        .map_err(|error| TlsError::new(format!("Cannot use TLS server identity: {error}")))?;
+    config.alpn_protocols = alpn_protocols;
+    Ok(config)
+}
+
+/// Build a [`tokio_rustls::TlsAcceptor`] from [`server_config`].
+#[cfg(feature = "tokio")]
+pub fn server_acceptor(
+    pem: ListenTlsPem,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<tokio_rustls::TlsAcceptor, TlsError> {
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(server_config(
+        pem,
+        alpn_protocols,
     )?)))
 }
 
@@ -400,5 +462,92 @@ mod tests {
         .await
         .unwrap();
         assert!(client_res.is_err());
+    }
+
+    #[test]
+    fn server_config_rejects_empty_client_ca() {
+        let pki = TestPki::generate("localhost");
+        let pem = ListenTlsPem {
+            cert: pki.client_chain_pem().into_bytes(),
+            key: pki.client_key_pem.into_bytes(),
+            client_ca: Some(Vec::new()),
+        };
+        assert!(server_config(pem, vec![b"h2".to_vec()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn server_acceptor_enforces_mtls_and_alpn() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.crt");
+        let cert_path = dir.path().join("tls.crt");
+        let key_path = dir.path().join("tls.key");
+        let pki = TestPki::generate("localhost");
+        pki.write_client_files(&ca_path, &cert_path, &key_path);
+
+        let pem = ListenTlsPem {
+            cert: pki.client_chain_pem().into_bytes(),
+            key: pki.client_key_pem.clone().into_bytes(),
+            client_ca: Some(pki.root_pem.clone().into_bytes()),
+        };
+        let acceptor = server_acceptor(pem, vec![b"h2".to_vec()]).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Client without a certificate is rejected by mTLS server.
+        let no_cert_tls = TlsConf {
+            ca: Some(ca_path.to_str().unwrap().into()),
+            cert: None,
+            key: None,
+        };
+        let connector = client_connector(&no_cert_tls, true).unwrap();
+        let (server_res, client_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                async {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    acceptor.accept(tcp).await
+                },
+                async {
+                    let tcp = TcpStream::connect(addr).await.unwrap();
+                    let name = ServerName::try_from("client.internal").unwrap().to_owned();
+                    let mut stream = connector.connect(name, tcp).await?;
+                    let mut buf = [0u8; 1];
+                    stream.read(&mut buf).await
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert!(server_res.is_err());
+        assert!(client_res.is_err());
+
+        // Client with valid certificate succeeds and negotiates ALPN.
+        let valid_tls = TlsConf {
+            ca: Some(ca_path.to_str().unwrap().into()),
+            cert: Some(cert_path.to_str().unwrap().into()),
+            key: Some(key_path.to_str().unwrap().into()),
+        };
+        let mut client_cfg = client_config(&valid_tls, true).unwrap();
+        client_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+        let (server_alpn, client_alpn) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                async {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let stream = acceptor.accept(tcp).await.unwrap();
+                    stream.get_ref().1.alpn_protocol().map(|p| p.to_vec())
+                },
+                async {
+                    let tcp = TcpStream::connect(addr).await.unwrap();
+                    let name = ServerName::try_from("client.internal").unwrap().to_owned();
+                    let stream = connector.connect(name, tcp).await.unwrap();
+                    stream.get_ref().1.alpn_protocol().map(|p| p.to_vec())
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(server_alpn.as_deref(), Some(b"h2".as_slice()));
+        assert_eq!(client_alpn.as_deref(), Some(b"h2".as_slice()));
     }
 }
